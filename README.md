@@ -19,6 +19,17 @@ CSV خام ──► اعتبارسنجی ──► پاک‌سازی ──► 
 | Python 3.10+ و `pip` | فقط برای حالت `local` (بدون Docker) | 3.10+ |
 | Git | مدیریت کد | هر نسخه |
 
+## اجرای سریع (سه دستور)
+
+```bash
+./run_pipeline.sh develop init     # ساخت env/develop.env با رمز تصادفی دیتابیس
+./run_pipeline.sh develop up       # build + بالا آوردن دیتابیس + اجرای پایپ‌لاین
+./run_pipeline.sh develop queries  # اجرای Queryهای تحلیلی روی دیتابیس
+```
+
+خروجی‌ها در `data/processed/` و لاگ‌ها در `logs/` ساخته می‌شوند. برای تست: `./run_pipeline.sh develop test`.
+راهنمای کامل دستورات: [USAGE.md](USAGE.md).
+
 ## سوییچ بین محیط‌ها (develop / stage / production)
 
 تغییر محیط = تغییر **کلمه‌ی اول** دستور. هر محیط فایل تنظیمات، پروژه‌ی Compose، شبکه، کانتینرها و Volume دیتابیس **جدا** دارد، پس هر سه می‌توانند هم‌زمان روی یک ماشین کار کنند.
@@ -35,6 +46,58 @@ CSV خام ──► اعتبارسنجی ──► پاک‌سازی ──► 
 | تأیید دستی | — | — | بله (باید `production` تایپ شود) |
 
 فایل‌های `env/*.env` **هرگز** در Git ثبت نمی‌شوند؛ فقط الگوهای `env/*.env.example` (بدون رمز) در مخزن هستند.
+
+## ساختار پوشه‌ها
+
+```
+traffic-violations-pipeline/
+├── run_pipeline.sh          # ورودی واحد برای همه‌ی محیط‌ها
+├── docker-compose.yml       # سرویس‌های db، pipeline و tests
+├── Dockerfile
+├── .env.example             # مرجع همه‌ی متغیرها
+├── env/                     # الگوی تنظیمات هر محیط (*.env.example)
+├── data/raw/                # ورودی: traffic_violations.csv
+├── data/processed/          # خروجی‌ها (در Git نیست)
+├── src/
+│   ├── config.py            # تنظیمات از Environment Variable + Logging
+│   ├── data_validation.py   # خواندن، پروفایل، قوانین اعتبارسنجی
+│   ├── data_cleaning.py     # سیاست مقادیر گمشده + تبدیل نوع
+│   ├── database_loader.py   # بارگذاری Idempotent + Retry + خطای قابل‌فهم
+│   ├── analysis.py          # شاخص‌های Pandas/NumPy + مقایسه با SQL
+│   └── pipeline.py          # هماهنگ‌کننده‌ی مراحل (python -m src.pipeline)
+├── sql/schema.sql           # Schema و Constraintها
+├── sql/analysis_queries.sql # پاسخ سؤال‌های ۱ تا ۱۱ (CTE + Window Function)
+├── tests/                   # Unit، Boundary، Integration
+└── docs/                    # قرارداد داده، برنامه‌ی تیم (Scrum)
+```
+
+هر ماژول یک مسئولیت دارد؛ تغییر در منبع داده (فقط `data_validation`)، منطق پاک‌سازی (فقط `data_cleaning`) یا مقصد ذخیره‌سازی (فقط `database_loader` + `schema.sql`) روی بقیه اثر جانبی ندارد.
+
+## خروجی‌های هر اجرا (`data/processed/`)
+
+| فایل | محتوا |
+|---|---|
+| `traffic_violations_clean.csv` | رکوردهای معتبر و تمیز |
+| `rejected_records.csv` | رکوردهای ردشده + شماره‌ی سطر + **دلیل رد** |
+| `analysis_report.md` / `.json` | شاخص‌های اصلی (تعداد، میانگین، روند ماهانه، …) |
+| `run_summary.json` | تعداد خوانده‌شده، معتبر، نامعتبر، وارد‌شده، قبلاً موجود |
+
+## تنظیمات (Environment Variable)
+
+همه‌ی مقادیر از محیط خوانده می‌شوند؛ فهرست کامل با توضیح در [`.env.example`](.env.example). مهم‌ترین‌ها:
+
+| متغیر | پیش‌فرض | توضیح |
+|---|---|---|
+| `APP_ENV` | `develop` | `develop` / `stage` / `production` |
+| `DB_HOST` | `localhost` | داخل Compose همیشه `db` (نام سرویس) است |
+| `DB_NAME` `DB_USER` | — | نام دیتابیس و کاربر |
+| `DB_PASSWORD` | **الزامی** | فقط در `env/<env>.env`؛ هرگز در کد یا Git |
+| `INPUT_CSV` | `data/raw/traffic_violations.csv` | مسیر ورودی (قابل تنظیم) |
+| `OUTPUT_DIR` / `LOG_DIR` | `data/processed` / `logs` | مسیر خروجی و لاگ |
+| `FINE_THRESHOLD` | `2000000` | آستانه‌ی «جریمه بالا» در Boolean Masking |
+| `DB_RETRY_ATTEMPTS` / `DB_RETRY_DELAY_SEC` | `5` / `2` | Retry محدود با Back-off نمایی |
+
+مسیر ورودی و خروجی را می‌توان از خط فرمان هم داد: `python -m src.pipeline --input FILE --output-dir DIR [--skip-db]`.
 
 ## فرضیات داده و پاک‌سازی
 
@@ -84,3 +147,21 @@ CSV خام ──► اعتبارسنجی ──► پاک‌سازی ──► 
 - کانتینر با کاربر غیر root و با uid/gid خودِ شما اجرا می‌شود تا فایل‌های خروجی مال شما باشند.
 - دسترسی‌ها: `data/processed` و `logs` ← `750`، فایل `env/*.env` ← `600` (اعمال: `./run_pipeline.sh <env> perms`).
 
+## تست و کنترل کیفیت
+
+```bash
+./run_pipeline.sh develop test      # داخل Docker، با دیتابیس واقعی
+```
+
+۸۰ تست: قوانین اعتبارسنجی، پاک‌سازی، شاخص‌ها، تنظیمات، Retry، کدهای خروج، و Integration (فایل ← دیتابیس، اجرای مجدد، Rollback، تطابق SQL با Pandas). جزئیات: [tests/README.md](tests/README.md).
+
+## محدودیت‌ها
+
+- فایل به‌صورت کامل در حافظه پردازش می‌شود (برای ۱۲۰۰ ردیف مناسب است؛ برای میلیون‌ها ردیف باید Chunk شود).
+- `DO NOTHING` یعنی اگر مقدار یک `violation_id` موجود در فایل جدید اصلاح شده باشد، رکورد قبلی به‌روز نمی‌شود (برای به‌روزرسانی باید Upsert پیاده شود).
+- فقط PostgreSQL پشتیبانی می‌شود؛ زمان‌بندی خودکار (Cron/Airflow)، TLS و Secret Manager در محدوده‌ی این پروژه نیست.
+- نتایج و محدودیت‌های کیفیت داده: [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md).
+
+## کار تیمی
+
+برنامه‌ی Scrum، تقسیم وظایف و روش کار با Git: [docs/TEAM_PLAN.md](docs/TEAM_PLAN.md).
