@@ -1,0 +1,80 @@
+# One compose file, three environments.
+#
+#   ./run_pipeline.sh develop up        (or stage / production)
+#
+# The script passes  --env-file env/<env>.env  and  -p tvp-<env>,  so every
+# environment gets its own containers, network and database volume, and all
+# three can run side by side on one machine (different host ports).
+#
+# Services talk to each other by SERVICE NAME (DB_HOST=db), never by localhost.
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: ${DB_RESTART_POLICY:-no}
+    environment:
+      POSTGRES_DB: ${DB_NAME:-traffic}
+      POSTGRES_USER: ${DB_USER:-traffic_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is not set - run ./run_pipeline.sh <env> init}
+    ports:
+      # published on the host only for local tools (psql, DBeaver); bound to 127.0.0.1
+      - "${DB_BIND_ADDRESS:-127.0.0.1}:${DB_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks: [backend]
+
+  pipeline:
+    build: .
+    image: tvp-pipeline:${APP_ENV:-develop}
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: &app_env
+      APP_ENV: ${APP_ENV:-develop}
+      DB_HOST: db                       # service name on the compose network
+      DB_PORT: "5432"                   # container port, not the published host port
+      DB_NAME: ${DB_NAME:-traffic}
+      DB_USER: ${DB_USER:-traffic_user}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is not set - run ./run_pipeline.sh <env> init}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      FINE_THRESHOLD: ${FINE_THRESHOLD:-2000000}
+      BATCH_SIZE: ${BATCH_SIZE:-1000}
+      DB_RETRY_ATTEMPTS: ${DB_RETRY_ATTEMPTS:-5}
+      DB_RETRY_DELAY_SEC: ${DB_RETRY_DELAY_SEC:-2}
+      INPUT_CSV: /app/data/raw/traffic_violations.csv
+      OUTPUT_DIR: /app/data/processed
+      LOG_DIR: /app/logs
+    volumes:
+      - ./data:/app/data                # input CSV + outputs survive container removal
+      - ./logs:/app/logs
+    networks: [backend]
+    restart: "no"
+
+  tests:
+    profiles: ["test"]                  # only started by: ./run_pipeline.sh <env> test
+    build: .
+    image: tvp-pipeline:${APP_ENV:-develop}
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *app_env
+      OUTPUT_DIR: /tmp/tvp_test_out     # tests must not overwrite real outputs
+      LOG_DIR: /tmp/tvp_test_logs
+    command: ["python", "-m", "pytest", "-v", "-p", "no:cacheprovider"]
+    networks: [backend]
+    restart: "no"
+
+volumes:
+  pgdata:                               # real name becomes tvp-<env>_pgdata
+
+networks:
+  backend:
