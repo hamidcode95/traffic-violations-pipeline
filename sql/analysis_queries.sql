@@ -39,6 +39,21 @@ FROM traffic_violations
 GROUP BY violation_type
 ORDER BY avg_fine DESC, violation_type;
 
+-- name: q05_monthly_trend
+-- Q5. Monthly trend, with change versus the previous month and a running total.
+WITH monthly AS (
+    SELECT CAST(date_trunc('month', violation_date) AS date) AS month_start,
+           COUNT(*)                                          AS cnt
+    FROM traffic_violations
+    GROUP BY 1
+)
+SELECT to_char(month_start, 'YYYY-MM')                      AS year_month,
+       cnt,
+       cnt - LAG(cnt) OVER (ORDER BY month_start)           AS change_vs_prev_month,
+       SUM(cnt) OVER (ORDER BY month_start)                 AS cumulative_cnt
+FROM monthly
+ORDER BY month_start;
+
 -- name: q06_vehicle_type_share
 -- Q6. Share of each vehicle type in all violations.
 SELECT vehicle_type,
@@ -47,6 +62,37 @@ SELECT vehicle_type,
 FROM traffic_violations
 GROUP BY vehicle_type
 ORDER BY cnt DESC, vehicle_type;
+
+-- name: q07_top5_districts
+-- Q7. Top 5 districts by number of violations.
+WITH district_counts AS (
+    SELECT city, district, COUNT(*) AS cnt
+    FROM traffic_violations
+    GROUP BY city, district
+)
+SELECT city, district, cnt,
+       ROW_NUMBER() OVER (ORDER BY cnt DESC, city, district) AS position
+FROM district_counts
+ORDER BY position
+LIMIT 5;
+
+-- name: q08_top_violation_per_district
+-- Q8. Most frequent violation type inside every district (ties: alphabetical).
+WITH counts AS (
+    SELECT city, district, violation_type, COUNT(*) AS cnt
+    FROM traffic_violations
+    GROUP BY city, district, violation_type
+),
+ranked AS (
+    SELECT city, district, violation_type, cnt,
+           ROW_NUMBER() OVER (PARTITION BY city, district
+                              ORDER BY cnt DESC, violation_type) AS rn
+    FROM counts
+)
+SELECT city, district, violation_type, cnt
+FROM ranked
+WHERE rn = 1
+ORDER BY city, district;
 
 -- name: q09_repeat_offender_fine
 -- Q9. Do repeat offenders pay different fines? (NULL = unknown history)
@@ -58,6 +104,18 @@ SELECT CASE WHEN is_repeat_offender IS NULL THEN 'unknown'
 FROM traffic_violations
 GROUP BY 1
 ORDER BY 1;
+
+-- name: q10_top_10_percent_fines
+-- Q10. Records in the top 10 percent of fine amounts (continuous 90th percentile).
+WITH threshold AS (
+    SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY fine_amount) AS p90
+    FROM traffic_violations
+)
+SELECT v.violation_id, v.city, v.district, v.violation_type, v.fine_amount
+FROM traffic_violations v
+CROSS JOIN threshold t
+WHERE v.fine_amount >= t.p90
+ORDER BY v.fine_amount DESC, v.violation_id;
 
 -- name: q11_rejected_by_reason
 -- Q11. How many records were rejected, and why? (one row may have several reasons)
