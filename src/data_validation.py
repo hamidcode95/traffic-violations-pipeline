@@ -127,3 +127,151 @@ def profile_dataframe(df: pd.DataFrame) -> dict:
         "duplicate_id_values": int((id_counts > 1).sum()),
         "extra_columns": extra_columns(df),
     }
+
+
+# ---------------------------------------------------------------------------------
+# parsing helpers (shared with data_cleaning)
+# ---------------------------------------------------------------------------------
+def blank_mask(series: pd.Series) -> pd.Series:
+    """True where the value is missing or only whitespace."""
+    return series.fillna("").astype(str).str.strip().eq("")
+
+
+def parse_datetime(series: pd.Series) -> pd.Series:
+    """Parse timestamps; unparseable values become NaT.
+
+    Contract format is ``YYYY-MM-DD HH:MM:SS``; plain ISO-8601 variants
+    (``2025-01-31``, ``2025-01-31T10:00:00``) are accepted as a fallback.
+    """
+    parsed = pd.to_datetime(series, format=DATE_FORMAT, errors="coerce")
+    retry = parsed.isna() & ~blank_mask(series)
+    if retry.any():
+        fallback = pd.to_datetime(series[retry], format="ISO8601", errors="coerce")
+        parsed = parsed.combine_first(fallback)
+    return parsed
+
+
+def parse_numeric(series: pd.Series) -> pd.Series:
+    return pd.to_numeric(series, errors="coerce")
+
+
+def parse_boolean(series: pd.Series) -> pd.Series:
+    """'true'/'1'/'yes' -> True, 'false'/'0'/'no' -> False, anything else -> <NA>."""
+    lowered = series.fillna("").astype(str).str.strip().str.lower()
+    result = pd.Series(pd.NA, index=series.index, dtype="boolean")
+    result[lowered.isin(TRUE_VALUES)] = True
+    result[lowered.isin(FALSE_VALUES)] = False
+    return result
+
+
+# ---------------------------------------------------------------------------------
+# individual validation rules (each returns a mask: True = rule violated)
+# ---------------------------------------------------------------------------------
+def find_null_required(df: pd.DataFrame) -> Dict[str, pd.Series]:
+    return {f"{NULL_PREFIX}{col}": blank_mask(df[col]) for col in REQUIRED_NOT_NULL}
+
+
+def find_invalid_dates(df: pd.DataFrame) -> pd.Series:
+    """Non-empty value that cannot be parsed as a timestamp."""
+    return ~blank_mask(df["violation_date"]) & parse_datetime(df["violation_date"]).isna()
+
+
+def find_invalid_fines(df: pd.DataFrame) -> Dict[str, pd.Series]:
+    raw = df["fine_amount"]
+    numeric = parse_numeric(raw)
+    not_blank = ~blank_mask(raw)
+    return {
+        # text that is not a number, or an infinite value
+        INVALID_FINE: not_blank & ~np.isfinite(numeric),
+        NEGATIVE_FINE: numeric < 0,
+    }
+
+
+def find_invalid_coordinates(df: pd.DataFrame) -> Dict[str, pd.Series]:
+    lat_blank, lon_blank = blank_mask(df["latitude"]), blank_mask(df["longitude"])
+    lat, lon = parse_numeric(df["latitude"]), parse_numeric(df["longitude"])
+    return {
+        # non-numeric text and out-of-range numbers are both invalid
+        INVALID_LATITUDE: ~lat_blank & ~lat.between(-90, 90),
+        INVALID_LONGITUDE: ~lon_blank & ~lon.between(-180, 180),
+        # location is optional, but a lone latitude or longitude is meaningless
+        INCOMPLETE_COORDINATES: lat_blank ^ lon_blank,
+    }
+
+
+def find_invalid_booleans(df: pd.DataFrame) -> pd.Series:
+    lowered = df["is_repeat_offender"].fillna("").astype(str).str.strip().str.lower()
+    return ~blank_mask(df["is_repeat_offender"]) & ~lowered.isin(TRUE_VALUES | FALSE_VALUES)
+
+
+def find_duplicate_ids(df: pd.DataFrame, exclude: pd.Series) -> pd.Series:
+    """Second and later occurrences of a violation_id.
+
+    Only rows that passed every other rule take part, so the *first valid*
+    occurrence is the one that is kept. Duplicates are never deleted silently:
+    they are rejected with the ``duplicate_violation_id`` reason.
+    """
+    candidates = df.loc[~exclude, "violation_id"].str.strip()
+    dup_index = candidates[candidates.duplicated(keep="first")].index
+    return pd.Series(df.index.isin(dup_index), index=df.index)
+
+
+# ---------------------------------------------------------------------------------
+# orchestration
+# ---------------------------------------------------------------------------------
+def collect_rule_masks(df: pd.DataFrame) -> Dict[str, pd.Series]:
+    masks: Dict[str, pd.Series] = {}
+    masks.update(find_null_required(df))
+    masks[INVALID_DATE] = find_invalid_dates(df)
+    masks.update(find_invalid_fines(df))
+    masks.update(find_invalid_coordinates(df))
+    masks[INVALID_BOOLEAN] = find_invalid_booleans(df)
+    return masks
+
+
+def validate(df: pd.DataFrame) -> ValidationResult:
+    """Split the raw rows into valid and rejected (with reasons)."""
+    check_required_columns(df)
+    df = df.reset_index(drop=True)
+    df["source_row"] = df.index + 2  # line number in the CSV file (line 1 is the header)
+
+    if df.empty:
+        rejected = df.copy()
+        rejected["reject_reasons"] = pd.Series(dtype=object)
+        return ValidationResult(valid=df.copy(), rejected=rejected, reason_counts={})
+
+    masks = collect_rule_masks(df)
+    any_failure = pd.Series(False, index=df.index)
+    for mask in masks.values():
+        any_failure |= mask.fillna(False)
+    masks[DUPLICATE_ID] = find_duplicate_ids(df, exclude=any_failure)
+
+    reasons: Dict[int, List[str]] = {}
+    reason_counts: Dict[str, int] = {}
+    for name, mask in masks.items():
+        flagged = mask.fillna(False)
+        if flagged.any():
+            reason_counts[name] = int(flagged.sum())
+            for idx in flagged[flagged].index:
+                reasons.setdefault(int(idx), []).append(name)
+
+    rejected_mask = df.index.isin(list(reasons))
+    rejected = df[rejected_mask].copy()
+    rejected["reject_reasons"] = [reasons[int(i)] for i in rejected.index]
+    valid = df[~rejected_mask].copy()
+
+    for name, count in sorted(reason_counts.items()):
+        log.warning("Rule %-28s flagged %d row(s)", name, count)
+    log.info("Validation finished: %d valid, %d rejected (of %d)", len(valid), len(rejected), len(df))
+    return ValidationResult(valid=valid, rejected=rejected, reason_counts=reason_counts)
+
+
+def write_rejected_csv(rejected: pd.DataFrame, path: Path | str) -> Path:
+    """Write rejected rows (+ reasons) for human review. BOM so Excel shows Persian text."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = rejected.copy()
+    out["reject_reasons"] = out["reject_reasons"].map(lambda r: ";".join(r))
+    ordered = ["source_row", *EXPECTED_COLUMNS, "reject_reasons"]
+    out[[c for c in ordered if c in out.columns]].to_csv(path, index=False, encoding="utf-8-sig")
+    return path
