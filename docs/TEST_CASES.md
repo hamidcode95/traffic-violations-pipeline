@@ -48,3 +48,87 @@
 | TC-C06 | قطعی بودن | ورودی یکسان دو بار | `clean` | خروجی دقیقاً یکسان | `TestCleaning::test_cleaning_is_deterministic` |
 | TC-C07 | جداسازی مختصات | معتبر، خارج بازه، نیمه‌پر، هر دو خالی | `split_invalid_coordinates` | دو سطر می‌مانند، دو سطر جدا می‌شوند | `TestCleaning::test_split_invalid_coordinates` |
 
+## د) شاخص‌ها (Pandas / NumPy)
+
+| ID | سناریو | Given | When | Then | تست خودکار |
+|---|---|---|---|---|---|
+| TC-A01 | شمارش کل | ۴ رکورد | `total_violations` | 4 | `TestAnalysis::test_total` |
+| TC-A02 | آمار جریمه با NumPy | ۱، ۲، ۳، ۴ میلیون | `fine_summary` | میانگین و میانه 2.5M، کمینه 1M، بیشینه 4M | `TestAnalysis::test_fine_summary_numpy` |
+| TC-A03 | جریمه‌ی داده‌ی خالی | بدون رکورد | `fine_summary` | `NaN`، بدون خطا | `TestAnalysis::test_fine_summary_of_empty_frame` |
+| TC-A04 | تساوی‌شکنی | دو نوع با تعداد برابر | `counts_by` | ترتیب الفبایی | `TestAnalysis::test_counts_by_type_tie_is_alphabetical` |
+| TC-A05 | کلید منطقه | «منطقه 1» در دو شهر | `counts_by_district` | سه گروه جدا | `TestAnalysis::test_district_key_includes_city` |
+| TC-A06 | روند ماهانه | دو ماه | `monthly_counts` | ماه‌ها مرتب با شمارش درست | `TestAnalysis::test_monthly_counts` |
+| TC-A07 | سهم وسیله | چند نوع | `vehicle_share` | جمع سهم‌ها 100 | `TestAnalysis::test_vehicle_share_sums_to_100` |
+| TC-A08 | Boolean Masking | آستانه 2.5M | `high_fine_mask` | دو رکورد (3M و 4M) | `TestAnalysis::test_boolean_masking_threshold` |
+| TC-A09 | ۱۰٪ بالا | ۴ رکورد | `top_percent_fines` | آستانه = چندک پیوسته‌ی 0.9، یک رکورد | `TestAnalysis::test_top_percent_uses_continuous_quantile` |
+| TC-A10 | متخلف تکراری | تکراری/غیرتکراری/نامشخص | `repeat_offender_comparison` | سه گروه، میانگین درست | `TestAnalysis::test_repeat_offender_groups` |
+| TC-A11 | پرتکرارترین تخلف منطقه | دو نوع در یک منطقه | `top_violation_per_district` | نوع A با ۲ مورد | `TestAnalysis::test_top_violation_per_district` |
+| TC-A12 | Queryهای پیشرفته | فایل SQL | `load_queries` | حداقل یک CTE و دو Window Function | `TestAnalysis::test_queries_file_has_cte_and_two_window_functions` |
+
+## هـ) تنظیمات
+
+| ID | سناریو | Given | When | Then | تست خودکار |
+|---|---|---|---|---|---|
+| TC-K01 | رمز الزامی | بدون `DB_PASSWORD` | `Settings.from_env` | `ConfigError` | `TestConfig::test_missing_password_is_a_clear_error` |
+| TC-K02 | رمز در حالت بدون DB | `require_db=False` | `Settings.from_env` | بدون خطا | `TestConfig::test_password_not_required_when_db_is_skipped` |
+| TC-K03 | محیط ناشناخته | `APP_ENV=qa` | `Settings.from_env` | `ConfigError` | `TestConfig::test_unknown_environment_is_rejected` |
+| TC-K04 | سه محیط معتبر | develop / stage / production | `Settings.from_env` | پذیرفته می‌شوند | `TestConfig::test_all_environments_are_accepted` |
+| TC-K05 | عدد نامعتبر | `DB_PORT=abc` | `Settings.from_env` | `ConfigError` | `TestConfig::test_invalid_number_is_rejected` |
+| TC-K06 | رمز در لاگ نمی‌آید | رمز مشخص | `repr` و `describe_database` | رمز در خروجی نیست | `TestConfig::test_password_is_never_in_repr_or_description` |
+| TC-K07 | نام Schema ناامن | `public"; DROP TABLE x;--` | `Settings.from_env` | `ConfigError` | `TestConfig::test_unsafe_schema_name_is_rejected` |
+
+## و) Retry و قطع دیتابیس (بدون نیاز به دیتابیس)
+
+| ID | سناریو | Given | When | Then | تست خودکار |
+|---|---|---|---|---|---|
+| TC-F01 | خطای موقت، بعد موفق | دو بار «connection refused» سپس موفق | `retry_call` | بار سوم موفق، دقیقاً ۳ تلاش | `TestRetryAndFailures::test_transient_error_is_retried_then_succeeds` |
+| TC-F02 | قطع دائمی | همیشه «connection refused» | `retry_call` | بعد از ۳ تلاش `DatabaseConnectionError` | `TestRetryAndFailures::test_gives_up_after_limited_attempts` |
+| TC-F03 | رمز اشتباه | «password authentication failed» | `retry_call` | فقط ۱ تلاش (Retry بی‌فایده است) | `TestRetryAndFailures::test_wrong_password_is_not_retried` |
+| TC-F04 | Back-off نمایی | تأخیر پایه ۱ ثانیه، ۴ تلاش | `retry_call` | انتظارها 1، 2، 4 ثانیه | `TestRetryAndFailures::test_backoff_doubles` |
+| TC-F05 | تشخیص خطای موقت | پیام «starting up» و «does not exist» | `is_transient` | اولی True، دومی False | `TestRetryAndFailures::test_transient_detection` |
+| TC-F06 | دیتابیس واقعاً در دسترس نیست | پورت 1، رمز مشخص | `wait_for_database` | پیام شامل Host:Port و `DB_HOST`، **بدون رمز** | `TestRetryAndFailures::test_unreachable_database_gives_friendly_error_without_password` |
+| TC-F07 | راهنمای نام سرویس | خطای اتصال | `friendly_message` | شامل راهنمای «service name 'db'» | `TestRetryAndFailures::test_friendly_message_mentions_service_name_hint` |
+
+## ز) خط فرمان و کد خروج
+
+| ID | سناریو | Given | When | Then | تست خودکار |
+|---|---|---|---|---|---|
+| TC-L01 | اجرای موفق بدون DB | فایل با یک رکورد معتبر و یک نامعتبر | `main --skip-db` | کد 0 و ۴ خروجی ساخته می‌شود | `TestCommandLine::test_success_with_skip_db` |
+| TC-L02 | فایل ناموجود | مسیر اشتباه | `main` | کد 2 | `TestCommandLine::test_missing_file_exit_code` |
+| TC-L03 | فایل خالی | ۰ بایت | `main` | کد 2 | `TestCommandLine::test_empty_file_exit_code` |
+| TC-L04 | ستون مفقود | فایل بدون `district` | `main` | کد 2 | `TestCommandLine::test_missing_column_exit_code` |
+| TC-L05 | فقط Header | فایل بدون داده | `main` | کد 0 (خطا نیست) | `TestCommandLine::test_header_only_file_is_not_an_error` |
+| TC-L06 | رمز تنظیم نشده | حذف `DB_PASSWORD` | `main` | کد 2 | `TestCommandLine::test_missing_password_exit_code` |
+| TC-L07 | قطعی بودن گزارش | ورودی یکسان دو بار | `main` | گزارش JSON دقیقاً یکسان | `TestCommandLine::test_same_input_gives_same_report` |
+
+## ح) Integration (نیازمند PostgreSQL؛ هر تست Schema موقت دارد)
+
+| ID | سناریو | Given | When | Then | تست خودکار |
+|---|---|---|---|---|---|
+| TC-I01 | فایل تا دیتابیس | ۷ ردیف: ۳ معتبر، ۴ نامعتبر | اجرای کامل | خوانده 7، معتبر 3، ردشده 4، وارد‌شده 3 | `TestIntegration::test_file_to_database_end_to_end` |
+| TC-I02 | اجرای مجدد | همان فایل دو بار | اجرای دوم | وارد‌شده 0، قبلاً موجود 3، جمع ردیف‌ها ثابت، دو ردیف Audit | `TestIntegration::test_rerun_does_not_create_duplicates` |
+| TC-I03 | فایل دوم با همپوشانی | دو شناسه‌ی قبلی + دو شناسه‌ی جدید | اجرای فایل دوم | 2 جدید، 2 قبلاً موجود | `TestIntegration::test_new_rows_in_a_second_file_are_added_once` |
+| TC-I04 | دلیل‌ها در دیتابیس | رکوردهای ردشده | Query روی `rejected_records` | چهار دلیل مورد انتظار | `TestIntegration::test_reject_reasons_are_stored_and_queryable` |
+| TC-I05 | محافظت دیتابیس | درج شناسه‌ی تکراری / جریمه‌ی منفی | INSERT مستقیم | هر دو با Constraint رد می‌شوند | `TestIntegration::test_database_constraints_protect_the_table` |
+| TC-I06 | SQL = Pandas | داده‌ی بارگذاری‌شده | `compare_sql_with_pandas` | همه‌ی مقایسه‌ها یکسان | `TestIntegration::test_sql_results_match_pandas` |
+| TC-I07 | Schema تکراری | اجرای دوباره‌ی `schema.sql` | `apply_schema` ×2 | بدون خطا | `TestIntegration::test_apply_schema_twice_is_safe` |
+| TC-I08 | Rollback | یک رکورد که Constraint را می‌شکند | `load_to_database` | هیچ جدولی تغییر نمی‌کند (Atomic) | `TestIntegration::test_failed_load_rolls_back_everything` |
+
+## ردیابی (هر تست ← یک ردیف)
+
+بعد از نوشتن تست‌ها، با این دستور مطمئن شوید هر تستِ فایل در این جدول آمده است (خروجی خالی = همه‌چیز پوشش داده شده):
+
+```bash
+python3 - <<'PY'
+import re
+tests = open("tests/test_pipeline.py", encoding="utf-8").read()
+doc = open("docs/TEST_CASES.md", encoding="utf-8").read()
+cls = None
+for line in tests.splitlines():
+    m = re.match(r"class (Test\w+)", line)
+    if m: cls = m.group(1)
+    m = re.match(r"\s+def (test_\w+)", line)
+    if m and f"{cls}::{m.group(1)}" not in doc:
+        print("missing in catalog:", f"{cls}::{m.group(1)}")
+PY
+```
