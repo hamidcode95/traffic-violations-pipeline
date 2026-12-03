@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+import sqlalchemy as sa
 
 from .config import PROJECT_ROOT, get_logger
 
 log = get_logger("analysis")
 
+QUERIES_FILE = PROJECT_ROOT / "sql" / "analysis_queries.sql"
+_QUERY_HEADER = re.compile(r"^--\s*name:\s*(\w+)\s*$", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------------
@@ -181,6 +185,83 @@ def write_report(report: dict, out_dir: Path | str) -> None:
         json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
     )
     (out_dir / "analysis_report.md").write_text(report_to_markdown(report), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------------
+# SQL cross-check (used by the integration tests and by --compare-sql)
+# ---------------------------------------------------------------------------------
+def load_queries(path: Path | str = QUERIES_FILE) -> Dict[str, str]:
+    """Split analysis_queries.sql into {name: sql} using the '-- name:' headers."""
+    text = Path(path).read_text(encoding="utf-8")
+    headers = list(_QUERY_HEADER.finditer(text))
+    return {
+        h.group(1): text[h.end() : (headers[i + 1].start() if i + 1 < len(headers) else len(text))].strip()
+        for i, h in enumerate(headers)
+    }
+
+
+def run_query(conn, sql: str) -> pd.DataFrame:
+    frame = pd.read_sql(sa.text(sql), conn)
+    for col in frame.columns:  # NUMERIC arrives as Decimal -> float
+        if frame[col].dtype == object and len(frame) and frame[col].map(lambda v: hasattr(v, "as_tuple")).all():
+            frame[col] = frame[col].astype(float)
+    return frame
+
+
+def _same(sql_df: pd.DataFrame, pandas_df: pd.DataFrame, sort_by: List[str], atol: float = 0.011) -> bool:
+    a = sql_df.sort_values(sort_by).reset_index(drop=True)
+    b = pandas_df[list(sql_df.columns)].sort_values(sort_by).reset_index(drop=True)
+    if a.shape != b.shape:
+        return False
+    for col in a.columns:
+        if pd.api.types.is_numeric_dtype(a[col]) and pd.api.types.is_numeric_dtype(b[col]):
+            if not np.allclose(a[col].astype(float), b[col].astype(float), atol=atol, equal_nan=True):
+                return False
+        elif not (a[col].astype(str).to_numpy() == b[col].astype(str).to_numpy()).all():
+            return False
+    return True
+
+
+def compare_sql_with_pandas(engine, df: pd.DataFrame, queries: Optional[Dict[str, str]] = None) -> List[dict]:
+    """Run key SQL queries and compare them with the Pandas result on the same data."""
+    queries = queries or load_queries()
+    cutoff, top_rows = top_percent_fines(df)
+    checks = []
+
+    with engine.connect() as conn:
+        def record(name: str, ok: bool, sql_value, pandas_value) -> None:
+            checks.append({"check": name, "ok": bool(ok), "sql": sql_value, "pandas": pandas_value})
+
+        total = int(run_query(conn, queries["q01_total_violations"]).iloc[0, 0])
+        record("q01 total violations", total == len(df), total, len(df))
+
+        sql_df = run_query(conn, queries["q04_avg_fine_by_violation_type"])
+        record("q04 avg fine by type", _same(sql_df, mean_fine_by(df, "violation_type"), ["violation_type"]),
+               len(sql_df), len(mean_fine_by(df, "violation_type")))
+
+        sql_df = run_query(conn, queries["q05_monthly_trend"])[["year_month", "cnt"]]
+        record("q05 monthly counts", _same(sql_df, monthly_counts(df), ["year_month"]), len(sql_df), len(monthly_counts(df)))
+
+        sql_df = run_query(conn, queries["q06_vehicle_type_share"])
+        record("q06 vehicle share", _same(sql_df, vehicle_share(df), ["vehicle_type"]), len(sql_df), len(vehicle_share(df)))
+
+        sql_df = run_query(conn, queries["q07_top5_districts"])[["city", "district", "cnt"]]
+        record("q07 top 5 districts", _same(sql_df, top_districts(df), ["city", "district"]), len(sql_df), 5)
+
+        sql_df = run_query(conn, queries["q08_top_violation_per_district"])
+        record("q08 top violation per district",
+               _same(sql_df, top_violation_per_district(df), ["city", "district"]), len(sql_df),
+               len(top_violation_per_district(df)))
+
+        sql_df = run_query(conn, queries["q09_repeat_offender_fine"])
+        record("q09 repeat offender fines",
+               _same(sql_df, repeat_offender_comparison(df), ["offender_group"]), len(sql_df),
+               len(repeat_offender_comparison(df)))
+
+        sql_df = run_query(conn, queries["q10_top_10_percent_fines"])
+        same_ids = set(sql_df["violation_id"]) == set(top_rows["violation_id"])
+        record("q10 top 10 percent fines", same_ids, len(sql_df), len(top_rows))
+    return checks
 
 
 # ---------------------------------------------------------------------------------
