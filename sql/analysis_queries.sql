@@ -1,0 +1,49 @@
+-- =====================================================================
+-- analysis_queries.sql  -  answers to the business questions (PostgreSQL)
+-- Each query starts with a "-- name: <id>" line so that the tests can load
+-- and run exactly these queries (see src/analysis.py: load_queries).
+-- Windows/CTE used: CTE (q05, q07, q08, q10), ROW_NUMBER (q07, q08),
+-- RANK (q02), SUM() OVER (q05, q06), LAG (q05).
+-- Note: district names repeat across cities ("منطقه 9" exists in Tehran AND
+-- Mashhad), so every district question groups by (city, district).
+-- =====================================================================
+
+-- name: q01_total_violations
+-- Q1. How many violations are stored?
+SELECT COUNT(*) AS total_violations
+FROM traffic_violations;
+
+-- name: q02_violation_type_frequency
+-- Q2. Which violation type is the most frequent? (rank 1 = most frequent)
+SELECT violation_type,
+       COUNT(*)                                  AS cnt,
+       RANK() OVER (ORDER BY COUNT(*) DESC)      AS freq_rank
+FROM traffic_violations
+GROUP BY violation_type
+ORDER BY cnt DESC, violation_type;
+
+-- name: q03_top_district
+-- Q3. Which district (city + district) has the most violations?
+SELECT city, district, COUNT(*) AS cnt
+FROM traffic_violations
+GROUP BY city, district
+ORDER BY cnt DESC, city, district
+LIMIT 1;
+
+-- name: q04_avg_fine_by_violation_type
+-- Q4. Average fine per violation type.
+SELECT violation_type,
+       COUNT(*)                       AS cnt,
+       ROUND(AVG(fine_amount), 2)     AS avg_fine
+FROM traffic_violations
+GROUP BY violation_type
+ORDER BY avg_fine DESC, violation_type;
+
+-- name: q06_vehicle_type_share
+-- Q6. Share of each vehicle type in all violations.
+SELECT vehicle_type,
+       COUNT(*)                                                  AS cnt,
+       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2)        AS share_pct
+FROM traffic_violations
+GROUP BY vehicle_type
+ORDER BY cnt DESC, vehicle_type;
