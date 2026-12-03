@@ -1,0 +1,27 @@
+# secrets - NEVER commit these (only the *.example templates are tracked)
+.env
+env/*.env
+*.pem
+id_rsa*
+id_ed25519*
+
+# generated data and logs (keep the folders via .gitkeep)
+data/processed/*
+!data/processed/.gitkeep
+logs/*
+!logs/.gitkeep
+*.log
+
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
