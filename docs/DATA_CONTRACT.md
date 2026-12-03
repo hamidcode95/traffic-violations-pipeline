@@ -2,6 +2,24 @@
 
 این سند مشخص می‌کند فایل ورودی چه شکلی باید داشته باشد، هر ستون چطور اعتبارسنجی/پاک‌سازی می‌شود و در دیتابیس به چه نوعی می‌رسد. منبع حقیقت در کد: `EXPECTED_COLUMNS` و `REQUIRED_NOT_NULL` در `src/data_validation.py` و `sql/schema.sql`.
 
+## ستون‌ها
+
+| ستون | نوع در فایل | الزامی | اعتبارسنجی | پاک‌سازی | نوع در PostgreSQL |
+|---|---|---|---|---|---|
+| `violation_id` | متن | بله | خالی نباشد، یکتا باشد | Trim | `VARCHAR(20) PRIMARY KEY` |
+| `violation_date` | `YYYY-MM-DD HH:MM:SS` | بله | قابل‌تبدیل به تاریخ (ISO-8601 هم پذیرفته می‌شود) | `datetime` بدون Time Zone | `TIMESTAMP NOT NULL` |
+| `city` | متن | بله | خالی نباشد | Trim، یکسان‌سازی حروف؛ Placeholder ← «نامشخص» | `VARCHAR(50) NOT NULL` |
+| `district` | متن | خیر | — | خالی/Placeholder ← «نامشخص» | `VARCHAR(50) NOT NULL` |
+| `vehicle_type` | متن | خیر | — | خالی/Placeholder ← «نامشخص» | `VARCHAR(50) NOT NULL` |
+| `violation_type` | متن | بله | خالی نباشد | Trim | `VARCHAR(100) NOT NULL` |
+| `fine_amount` | عدد | بله | عددی، متناهی، `>= 0` | `float64`، گرد به ۲ رقم | `NUMERIC(14,2) NOT NULL CHECK (>= 0)` |
+| `is_repeat_offender` | `True/False` (یا `1/0`, `yes/no`) | خیر | اگر پر است باید بولین باشد | `boolean`؛ خالی = `NULL` | `BOOLEAN` (NULL = نامشخص) |
+| `latitude` | عدد | خیر | بین ‑۹۰ و ۹۰ | `float64` | `DOUBLE PRECISION CHECK` |
+| `longitude` | عدد | خیر | بین ‑۱۸۰ و ۱۸۰ | `float64` | `DOUBLE PRECISION CHECK` |
+
+قید اضافه در دیتابیس: `latitude` و `longitude` یا هر دو `NULL` یا هر دو مقدار دارند.
+ستون‌های Lineage که خود پایپ‌لاین اضافه می‌کند: `source_file`، `ingested_at`.
+
 ## سیاست مقادیر گمشده (برای هر ستون متفاوت، با دلیل)
 
 | دسته | ستون‌ها | تصمیم | چرا |
