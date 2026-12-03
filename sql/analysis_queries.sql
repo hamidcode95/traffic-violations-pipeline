@@ -47,3 +47,36 @@ SELECT vehicle_type,
 FROM traffic_violations
 GROUP BY vehicle_type
 ORDER BY cnt DESC, vehicle_type;
+
+-- name: q09_repeat_offender_fine
+-- Q9. Do repeat offenders pay different fines? (NULL = unknown history)
+SELECT CASE WHEN is_repeat_offender IS NULL THEN 'unknown'
+            WHEN is_repeat_offender         THEN 'repeat'
+            ELSE 'non_repeat' END           AS offender_group,
+       COUNT(*)                             AS cnt,
+       ROUND(AVG(fine_amount), 2)           AS avg_fine
+FROM traffic_violations
+GROUP BY 1
+ORDER BY 1;
+
+-- name: q11_rejected_by_reason
+-- Q11. How many records were rejected, and why? (one row may have several reasons)
+SELECT reason, COUNT(*) AS rejected_rows
+FROM rejected_records r
+CROSS JOIN LATERAL unnest(r.reject_reasons) AS reason
+GROUP BY reason
+ORDER BY rejected_rows DESC, reason;
+
+-- name: q11b_rejected_total
+-- Q11 (total). Distinct rejected rows per source file.
+SELECT source_file, COUNT(*) AS rejected_rows
+FROM rejected_records
+GROUP BY source_file
+ORDER BY source_file;
+
+-- name: q12_pipeline_runs
+-- Audit: counts of every successful pipeline run (idempotency check: rows_inserted = 0 on re-runs).
+SELECT run_id, app_env, source_file, rows_read, rows_valid, rows_rejected,
+       rows_inserted, rows_already_present
+FROM pipeline_runs
+ORDER BY run_id;
