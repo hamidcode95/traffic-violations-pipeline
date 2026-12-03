@@ -365,3 +365,258 @@ class TestConfig:
     def test_unsafe_schema_name_is_rejected(self):
         with pytest.raises(ConfigError, match="DB_SCHEMA"):
             Settings.from_env({"DB_PASSWORD": "x", "DB_SCHEMA": 'public"; DROP TABLE x;--'})
+
+
+# ------------------------------------------------------------------------------------
+# retry + database failures (no database required)
+# ------------------------------------------------------------------------------------
+def _op_error(message: str) -> OperationalError:
+    return OperationalError("SELECT 1", {}, Exception(message))
+
+
+class TestRetryAndFailures:
+    @pytest.fixture
+    def settings(self):
+        return Settings.from_env({"DB_PASSWORD": "pw-123", "DB_RETRY_ATTEMPTS": "3", "DB_RETRY_DELAY_SEC": "0"})
+
+    def test_transient_error_is_retried_then_succeeds(self, settings):
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise _op_error("connection refused")
+            return "ok"
+
+        assert retry_call(flaky, settings, sleep=lambda s: None) == "ok" and len(calls) == 3
+
+    def test_gives_up_after_limited_attempts(self, settings):
+        calls = []
+
+        def always_down():
+            calls.append(1)
+            raise _op_error("connection refused")
+
+        with pytest.raises(DatabaseConnectionError):
+            retry_call(always_down, settings, sleep=lambda s: None)
+        assert len(calls) == 3
+
+    def test_wrong_password_is_not_retried(self, settings):
+        calls = []
+
+        def bad_login():
+            calls.append(1)
+            raise _op_error('password authentication failed for user "x"')
+
+        with pytest.raises(DatabaseConnectionError):
+            retry_call(bad_login, settings, sleep=lambda s: None)
+        assert len(calls) == 1
+
+    def test_backoff_doubles(self, settings):
+        waits = []
+        s = replace(settings, db_retry_delay_sec=1.0, db_retry_attempts=4)
+
+        def down():
+            raise _op_error("connection refused")
+
+        with pytest.raises(DatabaseConnectionError):
+            retry_call(down, s, sleep=waits.append)
+        assert waits == [1.0, 2.0, 4.0]
+
+    def test_transient_detection(self):
+        assert is_transient(_op_error("the database system is starting up"))
+        assert not is_transient(_op_error('database "x" does not exist'))
+
+    def test_unreachable_database_gives_friendly_error_without_password(self):
+        s = Settings.from_env(
+            {"DB_PASSWORD": "pw-123", "DB_HOST": "127.0.0.1", "DB_PORT": "1",
+             "DB_RETRY_ATTEMPTS": "2", "DB_RETRY_DELAY_SEC": "0", "DB_CONNECT_TIMEOUT_SEC": "1"}
+        )
+        engine = build_engine(s)
+        with pytest.raises(DatabaseConnectionError) as info:
+            wait_for_database(engine, s)
+        message = str(info.value)
+        assert "127.0.0.1:1" in message and "DB_HOST" in message and "pw-123" not in message
+        engine.dispose()
+
+    def test_friendly_message_mentions_service_name_hint(self):
+        s = Settings.from_env({"DB_PASSWORD": "x"})
+        assert "service name 'db'" in friendly_message(s, _op_error("connection refused"))
+
+
+# ------------------------------------------------------------------------------------
+# command line behaviour / exit codes (no database required: --skip-db)
+# ------------------------------------------------------------------------------------
+class TestCommandLine:
+    def _env(self, monkeypatch, base_env):
+        for key, value in base_env.items():
+            monkeypatch.setenv(key, value)
+
+    def test_success_with_skip_db(self, tmp_path, monkeypatch, base_env):
+        self._env(monkeypatch, base_env)
+        csv = write_csv(tmp_path / "in.csv", make_raw({}, {"fine_amount": "-5"}))
+        assert main(["--input", str(csv), "--skip-db"]) == EXIT_OK
+        out = tmp_path / "out"
+        assert (out / "rejected_records.csv").exists() and (out / "traffic_violations_clean.csv").exists()
+        assert (out / "run_summary.json").exists() and (out / "analysis_report.md").exists()
+
+    def test_missing_file_exit_code(self, tmp_path, monkeypatch, base_env):
+        self._env(monkeypatch, base_env)
+        assert main(["--input", str(tmp_path / "x.csv"), "--skip-db"]) == EXIT_BAD_INPUT
+
+    def test_empty_file_exit_code(self, tmp_path, monkeypatch, base_env):
+        self._env(monkeypatch, base_env)
+        (tmp_path / "e.csv").write_text("")
+        assert main(["--input", str(tmp_path / "e.csv"), "--skip-db"]) == EXIT_BAD_INPUT
+
+    def test_missing_column_exit_code(self, tmp_path, monkeypatch, base_env):
+        self._env(monkeypatch, base_env)
+        csv = write_csv(tmp_path / "m.csv", make_raw().drop(columns=["district"]))
+        assert main(["--input", str(csv), "--skip-db"]) == EXIT_BAD_INPUT
+
+    def test_header_only_file_is_not_an_error(self, tmp_path, monkeypatch, base_env):
+        self._env(monkeypatch, base_env)
+        csv = write_csv(tmp_path / "h.csv", pd.DataFrame(columns=EXPECTED_COLUMNS))
+        assert main(["--input", str(csv), "--skip-db"]) == EXIT_OK
+
+    def test_missing_password_exit_code(self, tmp_path, monkeypatch, base_env):
+        self._env(monkeypatch, base_env)
+        monkeypatch.delenv("DB_PASSWORD")
+        csv = write_csv(tmp_path / "in.csv", make_raw())
+        assert main(["--input", str(csv)]) == EXIT_BAD_INPUT
+
+    def test_same_input_gives_same_report(self, tmp_path, monkeypatch, base_env):
+        self._env(monkeypatch, base_env)
+        csv = write_csv(tmp_path / "in.csv", make_raw({}, {"city": "مشهد"}, {"fine_amount": "-1"}))
+        main(["--input", str(csv), "--skip-db"])
+        first = (tmp_path / "out" / "analysis_report.json").read_text(encoding="utf-8")
+        main(["--input", str(csv), "--skip-db"])
+        assert first == (tmp_path / "out" / "analysis_report.json").read_text(encoding="utf-8")
+
+
+# ------------------------------------------------------------------------------------
+# integration tests (PostgreSQL)
+# ------------------------------------------------------------------------------------
+@pytest.fixture
+def db_settings(tmp_path):
+    if not os.environ.get("DB_PASSWORD"):
+        pytest.skip("DB_PASSWORD not set - integration tests need PostgreSQL")
+    schema = f"test_{uuid.uuid4().hex[:8]}"
+    env = dict(os.environ, DB_SCHEMA=schema, DB_RETRY_ATTEMPTS="1", DB_RETRY_DELAY_SEC="0",
+               OUTPUT_DIR=str(tmp_path / "out"), LOG_DIR=str(tmp_path / "logs"))
+    settings = Settings.from_env(env)
+    engine = build_engine(settings)
+    try:
+        engine.connect().close()
+    except OperationalError:
+        engine.dispose()
+        pytest.skip("PostgreSQL is not reachable - integration test skipped")
+    yield settings
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    engine.dispose()
+
+
+def _scalar(settings, sql):
+    engine = build_engine(settings)
+    try:
+        with engine.connect() as conn:
+            return conn.exec_driver_sql(sql).scalar()
+    finally:
+        engine.dispose()
+
+
+def _sample_csv(tmp_path):
+    raw = make_raw(
+        {"violation_type": "سرعت غیرمجاز", "fine_amount": "1000000", "violation_date": "2025-01-05 10:00:00"},
+        {"violation_type": "پارک دوبل", "fine_amount": "2000000", "violation_date": "2025-01-25 11:00:00", "city": "مشهد", "is_repeat_offender": "True"},
+        {"violation_type": "پارک دوبل", "fine_amount": "3000000", "violation_date": "2025-02-02 12:00:00", "is_repeat_offender": None},
+        {"fine_amount": "-1"},                              # rejected: negative fine
+        {"violation_date": "not a date"},                   # rejected: invalid date
+        {"fine_amount": "1500000", "latitude": "95"},       # rejected: bad latitude
+        {"fine_amount": "4000000", "violation_date": "2025-02-10 09:00:00"},
+    )
+    raw.loc[6, "violation_id"] = "TV000001"                 # rejected: duplicate id
+    return write_csv(tmp_path / "sample.csv", raw)
+
+
+@pytest.mark.integration
+class TestIntegration:
+    def test_file_to_database_end_to_end(self, db_settings, tmp_path):
+        settings = replace(db_settings, input_csv=_sample_csv(tmp_path))
+        summary = run(settings)
+        assert (summary["rows_read"], summary["rows_valid"], summary["rows_rejected"]) == (7, 3, 4)
+        assert summary["rows_inserted"] == 3 and summary["rows_already_present"] == 0
+        assert _scalar(settings, "SELECT COUNT(*) FROM traffic_violations") == 3
+        assert _scalar(settings, "SELECT COUNT(*) FROM rejected_records") == 4
+
+    def test_rerun_does_not_create_duplicates(self, db_settings, tmp_path):
+        settings = replace(db_settings, input_csv=_sample_csv(tmp_path))
+        run(settings)
+        second = run(settings)
+        assert second["rows_inserted"] == 0 and second["rows_already_present"] == 3
+        assert _scalar(settings, "SELECT COUNT(*) FROM traffic_violations") == 3
+        assert _scalar(settings, "SELECT COUNT(*) FROM rejected_records") == 4  # replaced, not doubled
+        assert _scalar(settings, "SELECT COUNT(*) FROM pipeline_runs") == 2     # audit: one row per run
+
+    def test_new_rows_in_a_second_file_are_added_once(self, db_settings, tmp_path):
+        run(replace(db_settings, input_csv=_sample_csv(tmp_path)))
+        extra = write_csv(tmp_path / "second.csv", make_raw({}, {}, {}, {}).assign(
+            violation_id=["TV000001", "TV000002", "TV000050", "TV000051"]))
+        result = run(replace(db_settings, input_csv=extra))
+        assert result["rows_inserted"] == 2 and result["rows_already_present"] == 2
+
+    def test_reject_reasons_are_stored_and_queryable(self, db_settings, tmp_path):
+        run(replace(db_settings, input_csv=_sample_csv(tmp_path)))
+        reasons = _scalar(db_settings, "SELECT array_to_string(array_agg(DISTINCT r ORDER BY r), ',') "
+                                       "FROM rejected_records, unnest(reject_reasons) r")
+        assert reasons == f"{DUPLICATE_ID},{INVALID_DATE},{INVALID_LATITUDE},{NEGATIVE_FINE}"
+
+    def test_database_constraints_protect_the_table(self, db_settings, tmp_path):
+        run(replace(db_settings, input_csv=_sample_csv(tmp_path)))
+        with pytest.raises(Exception):  # primary key
+            _scalar(db_settings, "INSERT INTO traffic_violations (violation_id, violation_date, city, district, "
+                                 "vehicle_type, violation_type, fine_amount, source_file) VALUES "
+                                 "('TV000001', now(), 'c', 'd', 'v', 't', 1, 'f')")
+        with pytest.raises(Exception):  # negative fine
+            _scalar(db_settings, "INSERT INTO traffic_violations (violation_id, violation_date, city, district, "
+                                 "vehicle_type, violation_type, fine_amount, source_file) VALUES "
+                                 "('X1', now(), 'c', 'd', 'v', 't', -1, 'f')")
+
+    def test_sql_results_match_pandas(self, db_settings, tmp_path):
+        settings = replace(db_settings, input_csv=_sample_csv(tmp_path))
+        run(settings)
+        cleaned = pd.read_csv(settings.output_dir / "traffic_violations_clean.csv",
+                              parse_dates=["violation_date"], dtype={"is_repeat_offender": "boolean"})
+        engine = build_engine(settings)
+        try:
+            checks = analysis.compare_sql_with_pandas(engine, cleaned)
+        finally:
+            engine.dispose()
+        failed = [c for c in checks if not c["ok"]]
+        assert not failed, failed
+
+    def test_apply_schema_twice_is_safe(self, db_settings):
+        engine = build_engine(db_settings)
+        try:
+            apply_schema(engine, db_settings)
+            apply_schema(engine, db_settings)
+        finally:
+            engine.dispose()
+
+    def test_failed_load_rolls_back_everything(self, db_settings, tmp_path):
+        settings = replace(db_settings, input_csv=_sample_csv(tmp_path))
+        engine = build_engine(settings)
+        try:
+            wait_for_database(engine, settings)
+            apply_schema(engine, settings)
+            cleaned = clean(validate(read_raw_csv(settings.input_csv)).valid)
+            cleaned.loc[0, "fine_amount"] = -1.0  # violates the CHECK constraint inside the transaction
+            with pytest.raises(Exception):
+                load_to_database(engine, settings, cleaned, validate(read_raw_csv(settings.input_csv)).rejected,
+                                 "sample.csv", {"started_at": pd.Timestamp.now(tz="UTC").to_pydatetime(), "rows_read": 7})
+        finally:
+            engine.dispose()
+        assert _scalar(settings, "SELECT COUNT(*) FROM traffic_violations") == 0
+        assert _scalar(settings, "SELECT COUNT(*) FROM rejected_records") == 0
+        assert _scalar(settings, "SELECT COUNT(*) FROM pipeline_runs") == 0
