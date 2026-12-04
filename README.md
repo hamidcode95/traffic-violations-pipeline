@@ -162,6 +162,3 @@ traffic-violations-pipeline/
 - فقط PostgreSQL پشتیبانی می‌شود؛ زمان‌بندی خودکار (Cron/Airflow)، TLS و Secret Manager در محدوده‌ی این پروژه نیست.
 - نتایج و محدودیت‌های کیفیت داده: [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md).
 
-## کار تیمی
-
-برنامه‌ی Scrum، تقسیم وظایف و روش کار با Git: [docs/TEAM_PLAN.md](docs/TEAM_PLAN.md).
